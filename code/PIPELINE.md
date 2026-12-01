@@ -1,37 +1,39 @@
-# JULES-crop + VIVID - Python pipeline
+# Reproducible pipeline (Python)
 
-Emulates JULES-crop with a multi-output neural network and applies VIVID
-(variable importance + pairwise interactions).
+Run the scripts from inside `code/`, in order. Step 01 writes `model_data_big.csv`;
+the later steps read it (and `weights/`) from the working directory and write figures to `figs/`.
 
-## Input data (../data)
+| Step | Script | Output |
+|---|---|---|
+| 1 | `01_prep_data.py <path to JULES_simulacoes_diarias.xlsx>` | `model_data_big.csv` (196 cycles, thermal time + drivers + soil water + responses) |
+| 2 | `02_train.py` | `weights/` (net weights + scalers), `pred_insample.npz`, `pred_loco.npz`, `final_metrics.json` |
+| 3a | `03a_validate_random_year.py` | `validate2.json` (random 75/25 split + leave-one-year-out) |
+| 3b | `03b_validate_cycle.py` | `cycle_cv.json` (leave-one-cycle-out, whole cycles held out) |
+| 4 | `04_vivid.py` | `vivi_*.csv`, `vivid_out.json` (permutation importance + partial-dependence interactions, original-variable level) |
+| 5 | `05_bootstrap_importance.py` | `imp_ci.json` (cycle-block bootstrap 95% CIs on importance) |
+| 6 | `06_figures.py` | `figs/Fig2_obs_pred_LOCO.png`, heatmaps, networks (300 dpi, common scales) |
+| 7 | `07_vsup_figure.py` | `figs/Fig9_VSUP_importance.png` (value-suppressing uncertainty palette) |
 
-- `simulated.rds` - daily JULES-crop biometric output
-- `met_data_calibracao.csv` - sub-daily meteorological forcing
+## Model and predictors
 
-## How to run
+- Architecture: 256-128-64 ReLU, linear multi-output head, dropout, Adam, standardized I/O. Seeds fixed (train 123, VIVID 7).
+- Predictors: accumulated thermal time (∑GDD, base 8 °C), Tmean, Tmax, Tmin, solar radiation, precipitation, soil water content, soil moisture stress factor, and the production site (categorical, grouped feature in VIVID).
+- Cultivar and water regime are constant in this ensemble (single calibrated hybrid, rainfed) and are not predictors.
 
-    pip install -r requirements.txt
-    python 01_prep_data.py     # -> csv/model_data_v2.csv
-    python 02_train.py         # -> nn_v2.keras, eval_v2.npz, meta_v2.json
-    python 03_vivid.py         # -> csv/vivi_v2_{sdm,ldm,gdm}.csv
-    python 04_figures.py       # -> figures_300dpi/*.png and *.pdf
+## Validation
 
-With the fixed seeds (123 for training, 7 for VIVID) the result is deterministic.
+- **Random 75/25 split** — in-distribution accuracy.
+- **Leave-one-city-out** — each municipality held out entirely (site not used as predictor); transfer to a new location.
+- **Leave-one-year-out** — each season held out entirely.
+- **Leave-one-cycle-out** — grouped cross-validation over the 196 site–season cycles; no day of a tested cycle appears in training.
 
-## Expected result (test set)
+## Uncertainty
 
-| Output | R2 | RMSE (t/ha) |
-|--------|-----|-------------|
-| SDM    | 0.96 | 0.45 |
-| GDM    | 0.93 | 0.62 |
-| LDM    | 0.89 | 0.41 |
+Variable-importance uncertainty is estimated by a cycle-block bootstrap (resampling the 196 cycles
+with replacement, 150 replicates), reported as 95% confidence intervals and rendered with a VSUP.
 
-Importance ranking (all outputs): thermal time > cultivar > site > solar radiation.
+## Note on VIVID
 
-## Predictors
-
-Continuous: accumulated thermal time, Tmean, Tmax, solar radiation, diffuse radiation,
-specific humidity. Categorical: cultivar, site, water regime.
-
-The importance and interaction figures reported in the paper are produced with the `vivid`
-R package (see `../code_R`).
+`04_vivid.py` reimplements the VIVID measures (permutation importance + partial-dependence
+interactions) in Python. They agree with the R `vivid` package (v0.3.0) to r = 0.97–0.998 on the
+same network; the paper's figures use this Python implementation.

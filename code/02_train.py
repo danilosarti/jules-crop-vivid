@@ -1,35 +1,64 @@
-"""
-02 - Train the emulator (same architecture as the paper) and evaluate (R2/RMSE in t/ha).
-Input : csv/model_data_v2.csv    Output: nn_v2.keras, eval_v2.npz, meta_v2.json, csv/orig_v2.csv
-"""
-import os, numpy as np, pandas as pd, json
-os.environ['TF_CPP_MIN_LOG_LEVEL']='3'; os.environ['TF_ENABLE_ONEDNN_OPTS']='0'
+import os, json, numpy as np, pandas as pd
+os.environ['TF_CPP_MIN_LOG_LEVEL']='3'
 import tensorflow as tf
-from tensorflow.keras import layers, Model, Input
-tf.keras.utils.set_random_seed(123)
-BASE=os.path.dirname(os.path.abspath(__file__))
-d=pd.read_csv(f"{BASE}/csv/model_data_v2.csv")
-CONT=['gdd_cum','tmean','tmax','srad','diff_rad','q']; CAT=['cultivar','county','treatment']; RESP=['sdm','ldm','gdm']
-Xc=d[CONT].astype(float); cmin,cmax=Xc.min(),Xc.max(); Xc_n=(Xc-cmin)/(cmax-cmin)
-Xd=pd.get_dummies(d[CAT].astype(str),prefix=CAT)
-X=pd.concat([Xc_n.reset_index(drop=True),Xd.reset_index(drop=True)],axis=1).astype(float); feat=list(X.columns)
-Y=d[RESP].astype(float); ymin,ymax=Y.min(),Y.max(); Yn=(Y-ymin)/(ymax-ymin)
-rng=np.random.RandomState(123); idx=rng.permutation(len(X)); ntr=int(0.75*len(X)); tr,te=idx[:ntr],idx[ntr:]
-inp=Input(shape=(X.shape[1],))
-h=layers.Dense(256,activation='relu')(inp); h=layers.Dropout(0.5)(h)
-h=layers.Dense(128,activation='relu')(h); h=layers.Dropout(0.4)(h)
-h=layers.Dense(64,activation='relu')(h); h=layers.Dropout(0.3)(h)
-model=Model(inp, layers.Dense(3,activation='sigmoid')(h))
-model.compile(loss='mse',optimizer=tf.keras.optimizers.Adam(),metrics=['mse'])
-es=tf.keras.callbacks.EarlyStopping(patience=30,restore_best_weights=True,monitor='val_loss')
-model.fit(X.values[tr],Yn.values[tr],epochs=400,batch_size=16,validation_split=0.2,verbose=0,callbacks=[es])
-model.save(f"{BASE}/nn_v2.keras")
-dn=lambda a: a*(ymax.values-ymin.values)+ymin.values
-pte=dn(model.predict(X.values[te],verbose=0)); ate=dn(Yn.values[te]); m={}
-for i,c in enumerate(RESP):
-    a,p=ate[:,i],pte[:,i]; m[c]={'R2':round(float(1-np.sum((a-p)**2)/np.sum((a-a.mean())**2)),3),'RMSE':round(float(np.sqrt(np.mean((a-p)**2))),3)}
-print(json.dumps(m,indent=2))
-np.savez(f"{BASE}/eval_v2.npz",pred_te=pte,act_te=ate)
-d[CONT+CAT+RESP].to_csv(f"{BASE}/csv/orig_v2.csv",index=False)
-json.dump(dict(CONT=CONT,CAT=CAT,RESP=RESP,feat_names=feat,cmin=cmin.to_dict(),cmax=cmax.to_dict(),
-    ymin=ymin.to_dict(),ymax=ymax.to_dict(),metrics=m),open(f"{BASE}/meta_v2.json","w"))
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import r2_score, mean_squared_error
+
+SEED=123; np.random.seed(SEED); tf.random.set_seed(SEED)
+df = pd.read_csv('model_data_big.csv')
+RESP=['stem','leaf','grain']; NAME={'stem':'SDM','leaf':'LDM','grain':'GDM'}
+CONT=['gdd_cum','tmean','tmax','tmin','rad_dif','precip','fsmc','swc']
+cities=sorted(df['county'].unique()); years=sorted(df['year'].unique())
+
+def onehot(d, cats): 
+    m=pd.DataFrame({f'c_{c}':(d['county']==c).astype(float).values for c in cats})
+    return m
+CATS=cities
+Xc = np.hstack([df[CONT].values.astype(float), onehot(df,CATS).values])
+Y  = df[RESP].values.astype(float)
+FEAT = CONT + [f'c_{c}' for c in CATS]
+
+def build(nin,nout):
+    m=tf.keras.Sequential([tf.keras.layers.Input((nin,)),
+        tf.keras.layers.Dense(256,activation='relu'),tf.keras.layers.Dropout(0.1),
+        tf.keras.layers.Dense(128,activation='relu'),
+        tf.keras.layers.Dense(64,activation='relu'),
+        tf.keras.layers.Dense(nout)])
+    m.compile(optimizer=tf.keras.optimizers.Adam(1e-3),loss='mse'); return m
+
+# ---- final model on ALL data ----
+xs=StandardScaler().fit(Xc); ys=StandardScaler().fit(Y)
+model=build(Xc.shape[1],Y.shape[1])
+es=tf.keras.callbacks.EarlyStopping(patience=20,restore_best_weights=True,monitor='val_loss')
+model.fit(xs.transform(Xc),ys.transform(Y),validation_split=0.15,epochs=300,batch_size=256,verbose=0,callbacks=[es])
+pred_in=ys.inverse_transform(model.predict(xs.transform(Xc),verbose=0))
+insample={NAME[r]:{'R2':round(float(r2_score(Y[:,i],pred_in[:,i])),3),
+                   'RMSE':round(float(np.sqrt(mean_squared_error(Y[:,i],pred_in[:,i]))),3)} for i,r in enumerate(RESP)}
+print("IN-SAMPLE:",insample,flush=True)
+np.savez('pred_insample.npz', Y=Y, P=pred_in, resp=RESP)
+
+# save scalers + weights for genuine-R vivi rerun
+os.makedirs('weights',exist_ok=True)
+for i,l in enumerate([ly for ly in model.layers if l.__class__.__name__=='Dense'] if False else [ly for ly in model.layers if isinstance(ly,tf.keras.layers.Dense)]):
+    w,b=l.get_weights(); np.savetxt(f'weights/W{i+1}.csv',w,delimiter=','); np.savetxt(f'weights/b{i+1}.csv',b,delimiter=',')
+json.dump({'feat':FEAT,'x_mean':xs.mean_.tolist(),'x_scale':xs.scale_.tolist(),
+           'y_mean':ys.mean_.tolist(),'y_scale':ys.scale_.tolist(),'resp':[NAME[r] for r in RESP]},
+          open('weights/meta.json','w'))
+
+# ---- pooled leave-one-city-out predictions (climate only, honest out-of-sample) ----
+Xcl=df[CONT].values.astype(float)
+loco_pred=np.full_like(Y,np.nan)
+for ci in cities:
+    te=(df['county']==ci).values
+    xs2=StandardScaler().fit(Xcl[~te]); ys2=StandardScaler().fit(Y[~te])
+    m2=build(Xcl.shape[1],Y.shape[1])
+    m2.fit(xs2.transform(Xcl[~te]),ys2.transform(Y[~te]),validation_split=0.15,epochs=150,batch_size=512,verbose=0,
+           callbacks=[tf.keras.callbacks.EarlyStopping(patience=12,restore_best_weights=True)])
+    loco_pred[te]=ys2.inverse_transform(m2.predict(xs2.transform(Xcl[te]),verbose=0))
+    print("LOCO",ci,flush=True)
+np.savez('pred_loco.npz',Y=Y,P=loco_pred,city=df['county'].values,year=df['year'].values,resp=RESP)
+loco={NAME[r]:{'R2':round(float(r2_score(Y[:,i],loco_pred[:,i])),3),
+               'RMSE':round(float(np.sqrt(mean_squared_error(Y[:,i],loco_pred[:,i]))),3)} for i,r in enumerate(RESP)}
+print("LOCO POOLED:",loco,flush=True)
+json.dump({'insample':insample,'loco':loco},open('final_metrics.json','w'),indent=2)
+print("SAVED final_metrics.json")
